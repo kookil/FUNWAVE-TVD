@@ -72,6 +72,24 @@ MODULE METEO_MODULE
        LOGICAL :: WindHollandModel = .FALSE.
        LOGICAL :: AirPressure = .FALSE.
        LOGICAL :: WindWaveInteraction = .FALSE.
+! ---- MeteoGrid: gridded, time-varying pressure input (added) ----
+       LOGICAL :: MeteoGrid = .FALSE.
+       LOGICAL :: MG_UseFlow = .TRUE.
+       CHARACTER(LEN=200) :: METEO_GRID_FILE
+       INTEGER :: MG_NX, MG_NY, MG_NT, MG_K
+       INTEGER :: MG_CI1, MG_CI2, MG_CJ1, MG_CJ2                ! coarse box used by this rank
+       REAL(SP) :: MG_Lon0, MG_Lat0, MG_DLon, MG_DLat          ! pressure grid (SW node, spacing, deg)
+       REAL(SP) :: MG_GLon0, MG_GLat0, MG_GDLon, MG_GDLat      ! model grid (cell 1,1 and spacing, deg)
+       REAL(SP) :: MG_RhoG
+       REAL(SP), DIMENSION(:), ALLOCATABLE :: MG_Times, MG_WX, MG_WY
+       INTEGER, DIMENSION(:), ALLOCATABLE :: MG_I0, MG_J0
+       LOGICAL, DIMENSION(:), ALLOCATABLE :: MG_InX, MG_InY
+       REAL(SP), DIMENSION(:,:), ALLOCATABLE :: MG_PA, MG_PC, MG_VX, MG_VY, MG_PW
+       REAL(4), DIMENSION(:,:), ALLOCATABLE :: MG_Buf
+       CHARACTER(LEN=200), DIMENSION(:), ALLOCATABLE :: MG_PFiles, MG_VFiles
+! ---- grid spacing usable in both CARTESIAN and SPHERICAL builds (added) ----
+       REAL(SP) :: DXc, DYc
+       REAL(SP), DIMENSION(:,:), ALLOCATABLE :: DXm, DYm
        CHARACTER(LEN=80) WIND_FILE
        INTEGER :: NumTimeWindData
        REAL(SP), DIMENSION(:,:),ALLOCATABLE :: WindU2D,WindV2D
@@ -125,6 +143,18 @@ SUBROUTINE METEO_INITIAL
          StormPressureTotal=ZERO
          StormPressureX=ZERO
          StormPressureY=ZERO
+       ALLOCATE(DXm(Mloc,Nloc),DYm(Mloc,Nloc))
+# if defined (CARTESIAN)
+       DXm=DX
+       DYm=DY
+       DXc=DX
+       DYc=DY
+# else
+       DXm=DX
+       DYm=DY
+       DXc=DX(Ibeg,Jbeg)
+       DYc=DY(Ibeg,Jbeg)
+# endif
 
        ALLOCATE(WindU2D(Mloc,Nloc),WindV2D(Mloc,Nloc),MASK_WIND(Mloc,Nloc))
        WindU2D=ZERO
@@ -205,9 +235,24 @@ SUBROUTINE METEO_INITIAL
        ENDIF
 
 ! ------------------ meteo gausian
-  IF(MeteoGausian)THEN
+      CALL READ_LOGICAL(MeteoGrid,FILE_NAME,'MeteoGrid',ierr)
+      IF(ierr==1) MeteoGrid = .FALSE.
+
+  IF(MeteoGausian.OR.MeteoGrid)THEN
          AirPressure = .TRUE.
   ENDIF
+
+# if !defined (CARTESIAN)
+  IF(MeteoGausian.OR.WindHollandModel.OR.SlideModel)THEN
+#   if defined (PARALLEL)
+    IF(myid==0) WRITE(*,*)'MeteoGausian/WindHollandModel/SlideModel need a CARTESIAN build; use MeteoGrid'
+    CALL MPI_FINALIZE(ier)
+#   else
+    WRITE(*,*)'MeteoGausian/WindHollandModel/SlideModel need a CARTESIAN build; use MeteoGrid'
+#   endif
+    STOP
+  ENDIF
+# endif
 
 ! -------------------wind and pressure---------------
   IF(WindHollandModel.OR.WindConstantField)THEN
@@ -334,6 +379,10 @@ SUBROUTINE METEO_INITIAL
 
   ENDIF ! end meteogausian
 
+  IF(MeteoGrid) THEN
+     CALL MeteoGrid_Setup
+  ENDIF
+
 
   IF (WindConstantField) THEN
 
@@ -366,6 +415,10 @@ SUBROUTINE METEO_FORCING
     CALL MeteoGausian_Forcing
 
   ENDIF ! end meteogausian
+
+  IF (MeteoGrid) THEN
+    CALL MeteoGrid_Forcing
+  ENDIF
 
   IF(WindConstantField)THEN
 
@@ -412,32 +465,32 @@ SUBROUTINE Holland_Model_Setup
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !      Xco(Ibeg) = npx*(Mloc-2*Nghost)*DX
-	Xco(Ibeg) = (iista-1)*DX
+	Xco(Ibeg) = (iista-1)*DXc
 !---ykchoi Jan/23/2018]
 
 # else
      Xco(Ibeg) = ZERO
 # endif
      DO I = Ibeg+1,Mloc
-       Xco(I) = Xco(I-1)+DX
+       Xco(I) = Xco(I-1)+DXc
      ENDDO
      DO I = Ibeg-1,Ibeg-Nghost,-1
-       Xco(I) = Xco(I+1)-DX
+       Xco(I) = Xco(I+1)-DXc
      ENDDO
 
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !     Yco(Jbeg) = npy*(Nloc-2*Nghost)*DY
-      Yco(Jbeg) = (jjsta-1)*DY
+      Yco(Jbeg) = (jjsta-1)*DYc
 !---ykchoi Jan/23/2018]
 # else
      Yco(Jbeg) = ZERO
 # endif
      DO J = Jbeg+1,Nloc
-       Yco(J) = Yco(J-1)+DY
+       Yco(J) = Yco(J-1)+DYc
      ENDDO
      DO J = Jbeg-1,Jbeg-Nghost,-1
-       Yco(J) = Yco(J+1)-DY
+       Yco(J) = Yco(J+1)-DYc
      ENDDO
 
     TMP_NAME = TRIM(STORM_FILE)
@@ -658,10 +711,10 @@ SUBROUTINE Holland_Model_Forcing
     DO I=Ibeg,Iend
        StormPressureX(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I+1,J)-StormPressureTotal(I-1,J))/2.0_SP  &
-               /DX
+               /DXm(I,J)
        StormPressureY(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I,J+1)-StormPressureTotal(I,J-1))/2.0_SP  &
-               /DY
+               /DYm(I,J)
     ENDDO
     ENDDO
    ENDIF
@@ -763,31 +816,31 @@ SUBROUTINE Slide_Model_Setup
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !     Xco(Ibeg) = npx*(Mloc-2*Nghost)*DX
-      Xco(Ibeg) = (iista-1)*DX
+      Xco(Ibeg) = (iista-1)*DXc
 !---ykchoi Jan/23/2018]
 # else
      Xco(Ibeg) = ZERO
 # endif
      DO I = Ibeg+1,Mloc
-       Xco(I) = Xco(I-1)+DX
+       Xco(I) = Xco(I-1)+DXc
      ENDDO
      DO I = Ibeg-1,Ibeg-Nghost,-1
-       Xco(I) = Xco(I+1)-DX
+       Xco(I) = Xco(I+1)-DXc
      ENDDO
 
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !     Yco(Jbeg) = npy*(Nloc-2*Nghost)*DY
-      Yco(Jbeg) = (jjsta-1)*DY
+      Yco(Jbeg) = (jjsta-1)*DYc
 !---ykchoi Jan/23/2018]
 # else
      Yco(Jbeg) = ZERO
 # endif
      DO J = Jbeg+1,Nloc
-       Yco(J) = Yco(J-1)+DY
+       Yco(J) = Yco(J-1)+DYc
      ENDDO
      DO J = Jbeg-1,Jbeg-Nghost,-1
-       Yco(J) = Yco(J+1)-DY
+       Yco(J) = Yco(J+1)-DYc
      ENDDO
 
     TMP_NAME = TRIM(SLIDE_FILE)
@@ -936,10 +989,10 @@ SUBROUTINE Slide_Model_Forcing
     DO I=Ibeg,Iend
        StormPressureX(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I+1,J)-StormPressureTotal(I-1,J))/2.0_SP  &
-               /DX
+               /DXm(I,J)
        StormPressureY(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I,J+1)-StormPressureTotal(I,J-1))/2.0_SP  &
-               /DY
+               /DYm(I,J)
     ENDDO
     ENDDO
 
@@ -978,31 +1031,31 @@ SUBROUTINE MeteoGausian_Setup
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !     Xco(Ibeg) = npx*(Mloc-2*Nghost)*DX
-     Xco(Ibeg) = (iista-1)*DX
+     Xco(Ibeg) = (iista-1)*DXc
 !---ykchoi Jan/23/2018]
 # else
      Xco(Ibeg) = ZERO
 # endif
      DO I = Ibeg+1,Mloc
-       Xco(I) = Xco(I-1)+DX
+       Xco(I) = Xco(I-1)+DXc
      ENDDO
      DO I = Ibeg-1,Ibeg-Nghost,-1
-       Xco(I) = Xco(I+1)-DX
+       Xco(I) = Xco(I+1)-DXc
      ENDDO
 
 # if defined (PARALLEL)
 ![---ykchoi Jan/23/2018
 !     Yco(Jbeg) = npy*(Nloc-2*Nghost)*DY
-     Yco(Jbeg) = (jjsta-1)*DY
+     Yco(Jbeg) = (jjsta-1)*DYc
 !---ykchoi Jan/23/2018]
 # else
      Yco(Jbeg) = ZERO
 # endif
      DO J = Jbeg+1,Nloc
-       Yco(J) = Yco(J-1)+DY
+       Yco(J) = Yco(J-1)+DYc
      ENDDO
      DO J = Jbeg-1,Jbeg-Nghost,-1
-       Yco(J) = Yco(J+1)-DY
+       Yco(J) = Yco(J+1)-DYc
      ENDDO
 
     TMP_NAME = TRIM(STORM_FILE)
@@ -1183,15 +1236,315 @@ SUBROUTINE MeteoGausian_Forcing
     DO I=Ibeg,Iend
        StormPressureX(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I+1,J)-StormPressureTotal(I-1,J))/2.0_SP  &
-               /DX
+               /DXm(I,J)
        StormPressureY(I,J) = -Grav*H(I,J)*  &
                (StormPressureTotal(I,J+1)-StormPressureTotal(I,J-1))/2.0_SP  &
-               /DY
+               /DYm(I,J)
     ENDDO
     ENDDO
 
 END SUBROUTINE MeteoGausian_Forcing
 
+
+
+!-------------------------------------------------------------------------------------
+!  MeteoGrid: atmospheric pressure perturbation from gridded snapshots, with
+!  optical-flow (advection-corrected) time interpolation at every time step (added)
+!
+!  input.txt
+!     MeteoGrid = T
+!     METEO_GRID_FILE = ../meteo_flow/pprime_20200412.00Z/meteo_flow_control.txt
+!     MeteoGrid_Flow = T                   (optional, default T; F = plain linear in time)
+!     MeteoGrid_RhoWater = 1025.0          (optional; Pa -> m of water: p/(rho*g))
+!   CARTESIAN builds only (lon/lat of the model grid; SPHERICAL uses Lon_West etc.):
+!     MeteoGrid_Lon0 = -77.0   MeteoGrid_Lat0 = 35.0       lon/lat of global cell (1,1)
+!     MeteoGrid_DLon = 0.0041666667   MeteoGrid_DLat = 0.0041666667   spacing in degrees
+!
+!  METEO_GRID_FILE (text, written by prep_meteo_flow.py):
+!     line 1   NX NY
+!     line 2   LON0 LAT0 DLON DLAT        SW node and spacing (deg) of the pressure grid
+!     line 3   NT                         number of snapshots
+!     NT lines TIME PFILE VFILE           model time (s), snapshot, flow to next snapshot
+!                                         ("none" on the last line); relative to this file
+!  PFILE: float32 little-endian, NX*NY values, x (west->east) fastest, p' in Pa
+!  VFILE: two such blocks, vx then vy, displacement from this snapshot to the next,
+!         in pressure-grid cells
+!
+!  At model time t between snapshots k and k+1, a = (t-t_k)/(t_k+1 - t_k):
+!     p(x,t) = (1-a) P_k(x - a v) + a P_k+1(x + (1-a) v)          (on the pressure grid)
+!  then bilinear interpolation to the model grid. Outside the pressure grid p' = 0.
+!  Before the first / after the last snapshot that snapshot is held.
+!-------------------------------------------------------------------------------------
+SUBROUTINE MeteoGrid_Setup
+  USE GLOBAL,ONLY : INPUT_FILE_NAME
+# if defined (PARALLEL)
+  USE GLOBAL,ONLY : iista,jjsta
+# endif
+# if !defined (CARTESIAN)
+  USE GLOBAL,ONLY : Lon_West,Lat_South,Dphi,Dtheta
+# endif
+  USE INPUT_READ
+  IMPLICIT NONE
+  CHARACTER(LEN=200) :: FILE_NAME, DIR, pf, vf
+  INTEGER :: ierr, I, J, n, k, ig, jg
+  REAL(SP) :: x, rho
+  INTEGER :: ibuf(3)
+  REAL(SP) :: rbuf(4)
+
+  FILE_NAME = INPUT_FILE_NAME
+  CALL READ_STRING(METEO_GRID_FILE,FILE_NAME,'METEO_GRID_FILE',ierr)
+  IF(ierr==1) CALL MeteoGrid_Stop('METEO_GRID_FILE missing in input.txt')
+  CALL READ_LOGICAL(MG_UseFlow,FILE_NAME,'MeteoGrid_Flow',ierr)
+  IF(ierr==1) MG_UseFlow = .TRUE.
+  CALL READ_FLOAT(rho,FILE_NAME,'MeteoGrid_RhoWater',ierr)
+  IF(ierr==1) rho = 1025.0_SP
+  MG_RhoG = rho*Grav
+
+# if defined (CARTESIAN)
+  CALL READ_FLOAT(MG_GLon0,FILE_NAME,'MeteoGrid_Lon0',ierr)
+  IF(ierr==1) CALL MeteoGrid_Stop('MeteoGrid_Lon0 missing (needed in CARTESIAN builds)')
+  CALL READ_FLOAT(MG_GLat0,FILE_NAME,'MeteoGrid_Lat0',ierr)
+  IF(ierr==1) CALL MeteoGrid_Stop('MeteoGrid_Lat0 missing (needed in CARTESIAN builds)')
+  CALL READ_FLOAT(MG_GDLon,FILE_NAME,'MeteoGrid_DLon',ierr)
+  IF(ierr==1) CALL MeteoGrid_Stop('MeteoGrid_DLon missing (needed in CARTESIAN builds)')
+  CALL READ_FLOAT(MG_GDLat,FILE_NAME,'MeteoGrid_DLat',ierr)
+  IF(ierr==1) CALL MeteoGrid_Stop('MeteoGrid_DLat missing (needed in CARTESIAN builds)')
+# else
+  MG_GLon0 = Lon_West
+  MG_GLat0 = Lat_South
+  MG_GDLon = Dphi
+  MG_GDLat = Dtheta
+# endif
+
+! folder of the control file (data file names are relative to it)
+  k = INDEX(METEO_GRID_FILE,'/',BACK=.TRUE.)
+  DIR = ' '
+  IF(k>0) DIR = METEO_GRID_FILE(1:k)
+
+# if defined (PARALLEL)
+  IF(myid==0)THEN
+# endif
+    OPEN(301,FILE=TRIM(METEO_GRID_FILE),STATUS='OLD',IOSTAT=ierr)
+    IF(ierr/=0) CALL MeteoGrid_Stop('cannot open '//TRIM(METEO_GRID_FILE))
+    READ(301,*) MG_NX, MG_NY
+    READ(301,*) MG_Lon0, MG_Lat0, MG_DLon, MG_DLat
+    READ(301,*) MG_NT
+# if defined (PARALLEL)
+  ENDIF
+  ibuf = (/MG_NX, MG_NY, MG_NT/)
+  rbuf = (/MG_Lon0, MG_Lat0, MG_DLon, MG_DLat/)
+  CALL MPI_BCAST(ibuf,3,MPI_INTEGER,0,MPI_COMM_WORLD,ier)
+  CALL MPI_BCAST(rbuf,4,MPI_SP,0,MPI_COMM_WORLD,ier)
+  MG_NX = ibuf(1); MG_NY = ibuf(2); MG_NT = ibuf(3)
+  MG_Lon0 = rbuf(1); MG_Lat0 = rbuf(2); MG_DLon = rbuf(3); MG_DLat = rbuf(4)
+# endif
+
+  ALLOCATE(MG_Times(MG_NT), MG_PFiles(MG_NT), MG_VFiles(MG_NT), &
+           MG_PA(MG_NX,MG_NY), MG_PC(MG_NX,MG_NY), MG_VX(MG_NX,MG_NY), MG_VY(MG_NX,MG_NY), &
+           MG_PW(MG_NX,MG_NY), MG_Buf(MG_NX,MG_NY), &
+           MG_I0(Mloc), MG_WX(Mloc), MG_InX(Mloc), MG_J0(Nloc), MG_WY(Nloc), MG_InY(Nloc))
+  MG_VX = 0.0_SP
+  MG_VY = 0.0_SP
+  MG_PW = 0.0_SP
+
+# if defined (PARALLEL)
+  IF(myid==0)THEN
+# endif
+    DO n = 1, MG_NT
+      READ(301,*) MG_Times(n), pf, vf
+      MG_PFiles(n) = TRIM(DIR)//TRIM(pf)
+      MG_VFiles(n) = TRIM(DIR)//TRIM(vf)
+    ENDDO
+    CLOSE(301)
+# if defined (PARALLEL)
+  ENDIF
+  CALL MPI_BCAST(MG_Times,MG_NT,MPI_SP,0,MPI_COMM_WORLD,ier)
+# endif
+
+! model grid -> pressure grid indices/weights (both regular in lon/lat -> separable)
+  DO I = 1, Mloc
+# if defined (PARALLEL)
+    ig = (iista-1) + I - Nghost
+# else
+    ig = I - Nghost
+# endif
+    x = (MG_GLon0 + (ig-1)*MG_GDLon - MG_Lon0)/MG_DLon
+    MG_InX(I) = (x >= 0.0_SP .AND. x <= REAL(MG_NX-1,SP))
+    MG_I0(I) = MIN(MAX(INT(FLOOR(x))+1,1),MG_NX-1)
+    MG_WX(I) = MIN(MAX(x - REAL(MG_I0(I)-1,SP),0.0_SP),1.0_SP)
+  ENDDO
+  DO J = 1, Nloc
+# if defined (PARALLEL)
+    jg = (jjsta-1) + J - Nghost
+# else
+    jg = J - Nghost
+# endif
+    x = (MG_GLat0 + (jg-1)*MG_GDLat - MG_Lat0)/MG_DLat
+    MG_InY(J) = (x >= 0.0_SP .AND. x <= REAL(MG_NY-1,SP))
+    MG_J0(J) = MIN(MAX(INT(FLOOR(x))+1,1),MG_NY-1)
+    MG_WY(J) = MIN(MAX(x - REAL(MG_J0(J)-1,SP),0.0_SP),1.0_SP)
+  ENDDO
+
+! the part of the pressure grid this rank needs (only that part is advected each step)
+  MG_CI1 = MG_NX; MG_CI2 = 1; MG_CJ1 = MG_NY; MG_CJ2 = 1
+  DO I = 1, Mloc
+    IF(MG_InX(I))THEN
+      MG_CI1 = MIN(MG_CI1, MG_I0(I)); MG_CI2 = MAX(MG_CI2, MG_I0(I)+1)
+    ENDIF
+  ENDDO
+  DO J = 1, Nloc
+    IF(MG_InY(J))THEN
+      MG_CJ1 = MIN(MG_CJ1, MG_J0(J)); MG_CJ2 = MAX(MG_CJ2, MG_J0(J)+1)
+    ENDIF
+  ENDDO
+
+! first pair
+  MG_K = 1
+  CALL MeteoGrid_ReadBin(MG_PFiles(1), MG_PA)
+  IF(MG_NT >= 2)THEN
+    CALL MeteoGrid_ReadBin(MG_PFiles(2), MG_PC)
+    IF(MG_UseFlow) CALL MeteoGrid_ReadBin(MG_VFiles(1), MG_VX, MG_VY)
+  ELSE
+    MG_PC = MG_PA
+  ENDIF
+
+# if defined (PARALLEL)
+  IF(myid==0)THEN
+# endif
+    WRITE(*,'(A,I6,A,I5,A,I5,A,L2)')'MeteoGrid: ',MG_NT,' snapshots, grid ',MG_NX,' x ',MG_NY, &
+          ', optical flow:',MG_UseFlow
+    WRITE(3,'(A,I6,A,I5,A,I5,A,L2)')'MeteoGrid: ',MG_NT,' snapshots, grid ',MG_NX,' x ',MG_NY, &
+          ', optical flow:',MG_UseFlow
+    WRITE(3,'(A,4F14.8)')'  pressure grid lon0 lat0 dlon dlat: ',MG_Lon0,MG_Lat0,MG_DLon,MG_DLat
+    WRITE(3,'(A,4F14.8)')'  model grid    lon0 lat0 dlon dlat: ',MG_GLon0,MG_GLat0,MG_GDLon,MG_GDLat
+    WRITE(3,'(A,2F14.2)')'  first / last snapshot time (s): ',MG_Times(1),MG_Times(MG_NT)
+# if defined (PARALLEL)
+  ENDIF
+# endif
+END SUBROUTINE MeteoGrid_Setup
+
+
+SUBROUTINE MeteoGrid_ReadBin(fname, A, B)
+! rank 0 reads one (A) or two (A, B) float32 blocks of NX*NY values, then broadcast
+  IMPLICIT NONE
+  CHARACTER(LEN=*), INTENT(IN) :: fname
+  REAL(SP), DIMENSION(MG_NX,MG_NY), INTENT(OUT) :: A
+  REAL(SP), DIMENSION(MG_NX,MG_NY), INTENT(OUT), OPTIONAL :: B
+  INTEGER :: ierr
+
+# if defined (PARALLEL)
+  IF(myid==0)THEN
+# endif
+    OPEN(302,FILE=TRIM(fname),STATUS='OLD',FORM='UNFORMATTED',ACCESS='STREAM', &
+         CONVERT='LITTLE_ENDIAN',IOSTAT=ierr)
+    IF(ierr/=0) CALL MeteoGrid_Stop('cannot open '//TRIM(fname))
+    READ(302,IOSTAT=ierr) MG_Buf
+    IF(ierr/=0) CALL MeteoGrid_Stop('file too short: '//TRIM(fname))
+    A = REAL(MG_Buf,SP)
+    IF(PRESENT(B))THEN
+      READ(302,IOSTAT=ierr) MG_Buf
+      IF(ierr/=0) CALL MeteoGrid_Stop('file too short: '//TRIM(fname))
+      B = REAL(MG_Buf,SP)
+    ENDIF
+    CLOSE(302)
+# if defined (PARALLEL)
+  ENDIF
+  CALL MPI_BCAST(A,MG_NX*MG_NY,MPI_SP,0,MPI_COMM_WORLD,ier)
+  IF(PRESENT(B)) CALL MPI_BCAST(B,MG_NX*MG_NY,MPI_SP,0,MPI_COMM_WORLD,ier)
+# endif
+END SUBROUTINE MeteoGrid_ReadBin
+
+
+REAL(SP) FUNCTION MeteoGrid_Bil(F, x, y)
+! bilinear value of F at fractional (1-based) grid position (x, y), clamped to the grid
+  IMPLICIT NONE
+  REAL(SP), DIMENSION(MG_NX,MG_NY), INTENT(IN) :: F
+  REAL(SP), INTENT(IN) :: x, y
+  REAL(SP) :: xc, yc, wx, wy
+  INTEGER :: i0, j0
+  xc = MIN(MAX(x, 1.0_SP), REAL(MG_NX,SP))
+  yc = MIN(MAX(y, 1.0_SP), REAL(MG_NY,SP))
+  i0 = MIN(INT(xc), MG_NX-1)
+  j0 = MIN(INT(yc), MG_NY-1)
+  wx = xc - REAL(i0,SP)
+  wy = yc - REAL(j0,SP)
+  MeteoGrid_Bil = (1.0_SP-wx)*(1.0_SP-wy)*F(i0,j0)   + wx*(1.0_SP-wy)*F(i0+1,j0) &
+                + (1.0_SP-wx)*wy*F(i0,j0+1)          + wx*wy*F(i0+1,j0+1)
+END FUNCTION MeteoGrid_Bil
+
+
+SUBROUTINE MeteoGrid_Forcing
+  USE GLOBAL,ONLY : TIME
+  IMPLICIT NONE
+  INTEGER :: I, J, i0, j0
+  REAL(SP) :: a, wx, wy, vx, vy
+
+! move to the snapshot pair (K, K+1) that brackets TIME
+  DO WHILE (MG_K+1 < MG_NT)
+    IF(TIME <= MG_Times(MG_K+1)) EXIT
+    MG_K = MG_K + 1
+    MG_PA = MG_PC
+    CALL MeteoGrid_ReadBin(MG_PFiles(MG_K+1), MG_PC)
+    IF(MG_UseFlow) CALL MeteoGrid_ReadBin(MG_VFiles(MG_K), MG_VX, MG_VY)
+  ENDDO
+
+  IF(MG_NT < 2)THEN
+    a = 0.0_SP
+  ELSE
+    a = (TIME - MG_Times(MG_K))/(MG_Times(MG_K+1) - MG_Times(MG_K))
+    a = MIN(MAX(a, 0.0_SP), 1.0_SP)
+  ENDIF
+
+! p' at time TIME on the part of the pressure grid this rank needs
+  DO j0 = MG_CJ1, MG_CJ2
+  DO i0 = MG_CI1, MG_CI2
+    IF(a <= 0.0_SP)THEN
+      MG_PW(i0,j0) = MG_PA(i0,j0)
+    ELSEIF(a >= 1.0_SP)THEN
+      MG_PW(i0,j0) = MG_PC(i0,j0)
+    ELSE
+      vx = MG_VX(i0,j0); vy = MG_VY(i0,j0)
+      MG_PW(i0,j0) = (1.0_SP-a)*MeteoGrid_Bil(MG_PA, REAL(i0,SP)-a*vx, REAL(j0,SP)-a*vy) &
+                   + a*MeteoGrid_Bil(MG_PC, REAL(i0,SP)+(1.0_SP-a)*vx, REAL(j0,SP)+(1.0_SP-a)*vy)
+    ENDIF
+  ENDDO
+  ENDDO
+
+! pressure grid -> model grid, Pa -> m of water
+  DO J = 1, Nloc
+  DO I = 1, Mloc
+    IF(MG_InX(I).AND.MG_InY(J))THEN
+      i0 = MG_I0(I); j0 = MG_J0(J); wx = MG_WX(I); wy = MG_WY(J)
+      StormPressureTotal(I,J) = ((1.0_SP-wx)*(1.0_SP-wy)*MG_PW(i0,j0) + wx*(1.0_SP-wy)*MG_PW(i0+1,j0) &
+                               + (1.0_SP-wx)*wy*MG_PW(i0,j0+1)        + wx*wy*MG_PW(i0+1,j0+1)) / MG_RhoG
+    ELSE
+      StormPressureTotal(I,J) = 0.0_SP
+    ENDIF
+  ENDDO
+  ENDDO
+
+  DO J=Jbeg,Jend
+  DO I=Ibeg,Iend
+     StormPressureX(I,J) = -Grav*H(I,J)*  &
+             (StormPressureTotal(I+1,J)-StormPressureTotal(I-1,J))/2.0_SP/DXm(I,J)
+     StormPressureY(I,J) = -Grav*H(I,J)*  &
+             (StormPressureTotal(I,J+1)-StormPressureTotal(I,J-1))/2.0_SP/DYm(I,J)
+  ENDDO
+  ENDDO
+END SUBROUTINE MeteoGrid_Forcing
+
+
+SUBROUTINE MeteoGrid_Stop(msg)
+  IMPLICIT NONE
+  CHARACTER(LEN=*), INTENT(IN) :: msg
+# if defined (PARALLEL)
+  WRITE(*,*) 'MeteoGrid ERROR: ', TRIM(msg)
+  CALL MPI_ABORT(MPI_COMM_WORLD, 1, ier)
+# else
+  WRITE(*,*) 'MeteoGrid ERROR: ', TRIM(msg)
+# endif
+  STOP
+END SUBROUTINE MeteoGrid_Stop
 
 END MODULE METEO_MODULE
 
